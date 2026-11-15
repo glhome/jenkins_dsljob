@@ -33,6 +33,9 @@ if ($resolved) {
             source                = [string]$ssu.source
             updateId              = [string]$ssu.updateId
             artifactoryRecorded   = [bool]$ssu.artifactoryRecorded
+            origin                = [ordered]@{
+                catalogUrl = [string]$ssu.url
+            }
         }
         $updatePackageRecords += $ssuRecord
     }
@@ -49,6 +52,9 @@ if ($resolved) {
                 source                = [string]$package.source
                 updateId              = [string]$package.updateId
                 artifactoryRecorded   = [bool]$package.artifactoryRecorded
+                origin                = [ordered]@{
+                    catalogUrl = [string]$package.url
+                }
             }
             $lcuPackageRecords += $record
             $updatePackageRecords += $record
@@ -86,19 +92,51 @@ if ($resolved) {
     }
 }
 
+# Ensure every update package retains its original Microsoft Catalog URL.
+$missingCatalogUrls = @(
+    $updatePackageRecords | Where-Object {
+        [string]::IsNullOrWhiteSpace([string]$_.origin.catalogUrl)
+    }
+)
+
+if ($missingCatalogUrls.Count -gt 0) {
+    $missingText = @(
+        $missingCatalogUrls | ForEach-Object {
+            "  $($_.component) $($_.kb) $($_.fileName)"
+        }
+    ) -join "`r`n"
+
+    throw "Cannot generate image manifest: original Microsoft Catalog URL is missing:`r`n$missingText"
+}
+
 $lcu = $null
 if ($resolved) {
+    $lcuCatalogUrl = ''
+
+    $msuPackage = @(
+        $resolved.lcu.packages | Where-Object {
+            [string]$_.type -eq 'msu'
+        } | Select-Object -First 1
+    )
+
+    if ($msuPackage.Count -gt 0) {
+        $lcuCatalogUrl = [string]$msuPackage[0].url
+    }
+
     $lcu = [ordered]@{
-        kb             = $resolved.kb
-        build          = $resolved.build
-        releaseDate    = $resolved.releaseDate
-        updateId       = $resolved.updateId
-        fileName       = $resolved.fileName
-        sha256         = $resolved.sha256
-        artifactoryUrl = $resolved.artifactoryUrl
+        kb              = $resolved.kb
+        build           = $resolved.build
+        releaseDate     = $resolved.releaseDate
+        updateId        = $resolved.updateId
+        fileName        = $resolved.fileName
+        sha256          = $resolved.sha256
+        artifactoryUrl  = $resolved.artifactoryUrl
         artifactoryPath = $resolved.artifactoryPath
-        source         = $resolved.source
-        packages       = @($lcuPackageRecords)
+        source          = $resolved.source
+        packages        = @($lcuPackageRecords)
+        origin          = [ordered]@{
+            catalogUrl = $lcuCatalogUrl
+        }
     }
 }
 
