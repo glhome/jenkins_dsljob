@@ -685,10 +685,17 @@ else {
 }
     }
 
+    
     # -----------------------------------------------------------------------
-    # Component cleanup
+    # Component cleanup and ResetBase
     # -----------------------------------------------------------------------
 
+    Write-Host ''
+    Write-Host '============================================================'
+    Write-Host ' Component Cleanup and ResetBase'
+    Write-Host '============================================================'
+
+    # Remove superseded components.
     Invoke-Dism `
         -Operation 'Start Component Cleanup' `
         -Arguments @(
@@ -696,6 +703,21 @@ else {
             '/Cleanup-Image'
             '/StartComponentCleanup'
         )
+
+    # Permanently remove superseded component versions.
+    # Existing installed updates can no longer be uninstalled.
+    Invoke-Dism `
+        -Operation 'Reset Component Base' `
+        -Arguments @(
+            "/Image:$MountDir"
+            '/Cleanup-Image'
+            '/StartComponentCleanup'
+            '/ResetBase'
+        )
+
+    Write-Host ''
+    Write-Host 'Component cleanup and ResetBase completed.'
+
 
     # -----------------------------------------------------------------------
     # Commit
