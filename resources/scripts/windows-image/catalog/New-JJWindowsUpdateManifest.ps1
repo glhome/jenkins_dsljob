@@ -4,6 +4,10 @@ param(
     [ValidatePattern('^20\d{2}-(0[1-9]|1[0-2])$')]
     [string]$Month,
 
+    # Optional exact Microsoft Update Catalog last-updated date for LCU only.
+    [ValidatePattern('^20\d{2}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$')]
+    [string]$CatalogDate,
+
     [Parameter(Mandatory=$true)]
     [ValidateSet('windows10-21h2')]
     [string]$Profile,
@@ -38,6 +42,19 @@ param(
 if ([string]::IsNullOrWhiteSpace($Month)) {
     $Month = (Get-Date).ToString('yyyy-MM')
     Write-Host "Month not specified. Using current month: $Month"
+}
+
+if ($CatalogDate) {
+    $parsedCatalogDate = [datetime]::MinValue
+    if (-not [datetime]::TryParseExact(
+        $CatalogDate,
+        'yyyy-MM-dd',
+        [Globalization.CultureInfo]::InvariantCulture,
+        [Globalization.DateTimeStyles]::None,
+        [ref]$parsedCatalogDate
+    )) {
+        throw "CatalogDate '$CatalogDate' is not a valid calendar date. Use yyyy-MM-dd."
+    }
 }
 
 Set-StrictMode -Version Latest
@@ -110,7 +127,7 @@ function Get-TitleDate {
 
     # 1. Prefer the actual Catalog release/publication date.
     $v = Get-Prop $Item @(
-        'ReleaseDate',
+        'CatalogDate',
         'DateReleased',
         'PublishedDate'
     )
@@ -159,7 +176,23 @@ function Test-ReleaseMonth {
     return ($d -and $d.ToString('yyyy-MM') -eq $ExpectedMonth)
 }
 
+function Get-CatalogDate {
+    param([object]$Item)
 
+    # OSD Get-MsUpCat exposes the Catalog's 'Last Updated' column as
+    # LastUpdated. This is not claimed to be the original release date.
+    $value = Get-Prop $Item @('LastUpdated')
+    if ($null -eq $value -or [string]::IsNullOrWhiteSpace([string]$value)) {
+        return $null
+    }
+
+    try {
+        return ([datetime]$value).Date
+    }
+    catch {
+        return $null
+    }
+}
 function Get-CatalogDownload {
     param(
         [Parameter(Mandatory=$true)][string]$UpdateId,
@@ -599,11 +632,16 @@ else {
     Write-Host 'No baseline SSU found and no replacement SSU was requested. Other update categories can still be updated.'
 }
 
-# Resolve only monthly LCU and .NET records. SSU selection is deliberately
-# separate and is never driven by the newest Catalog result.
+# Resolve LCU and .NET independently. -CatalogDate affects only LCU;
+# .NET Framework 4.8 always remains tied to -Month. SSU remains baseline-driven.
+$lcuQuery = if ($CatalogDate) {
+    "$CatalogDate $osLabel $release cumulative update $archToken"
+} else {
+    "$Month $osLabel $release cumulative update $archToken"
+}
 $specs = @(
-    [pscustomobject]@{Kind='LCU'; Query="$Month $osLabel $release cumulative update $archToken"; Monthly=$true},
-    [pscustomobject]@{Kind='DOTNET'; Query="$Month $osLabel $release .NET Framework 4.8 cumulative update $archToken"; Monthly=$true}
+    [pscustomobject]@{Kind='LCU'; Query=$lcuQuery},
+    [pscustomobject]@{Kind='DOTNET'; Query="$Month $osLabel $release .NET Framework 4.8 cumulative update $archToken"}
 )
 $resolved = @{}
 foreach ($spec in $specs) {
@@ -612,13 +650,26 @@ foreach ($spec in $specs) {
         if (-not (Test-ApplicableTitle -Title $title -Kind $spec.Kind)) { continue }
         $classification = [string](Get-Prop $item @('Classification','UpdateType'))
         if ($spec.Kind -ne 'SSU' -and $classification -notmatch '(?i)Security Updates') { continue }
-        $date = Get-TitleDate -Title $title -Item $item
-        if (-not $date) { continue }
-        if (-not (Test-ReleaseMonth -Title $title -Item $item -ExpectedMonth $Month)) { continue }
+
+        if ($spec.Kind -eq 'LCU' -and $CatalogDate) {
+            $date = Get-CatalogDate -Item $item
+            if (-not $date) {
+                Write-Verbose "Skipping LCU without explicit Catalog last-updated date: $title"
+                continue
+            }
+            if ($date.ToString('yyyy-MM-dd') -ne $CatalogDate) { continue }
+            Write-Host "Exact-date LCU match: $title (Catalog last-updated date $($date.ToString('yyyy-MM-dd')))"
+        }
+        else {
+            $date = Get-TitleDate -Title $title -Item $item
+            if (-not $date) { continue }
+            if (-not (Test-ReleaseMonth -Title $title -Item $item -ExpectedMonth $Month)) { continue }
+        }
+
         [pscustomobject]@{ Item=$item; Date=$date; Title=$title }
     }
     $hits = @($hits)
-    # Keep each same-month applicable record; do not silently discard distinct KBs.
+    # Keep each matching applicable record; do not silently discard distinct KBs.
     $resolved[$spec.Kind] = @($hits | Sort-Object Date,Title -Descending | Group-Object Title | ForEach-Object { $_.Group[0].Item })
 }
 
@@ -628,7 +679,12 @@ $lcuCount = @($resolved['LCU']).Count
 $dotnetCount = @($resolved['DOTNET']).Count
 
 if ($lcuCount -eq 0) {
-    Write-Host "No new LCU found for $Profile in $Month. Preserving baseline LCU."
+    if ($CatalogDate) {
+        Write-Host "No LCU with Catalog last-updated date $CatalogDate found for $Profile. Preserving baseline LCU."
+    }
+    else {
+        Write-Host "No new LCU found for $Profile in $Month. Preserving baseline LCU."
+    }
 }
 if ($dotnetCount -eq 0) {
     Write-Host "No new .NET 4.8 update found for $Profile in $Month. Preserving baseline .NET update."
@@ -650,7 +706,11 @@ $profileFolder = if ($Profile -eq 'windows10-21h2') {
     '11_24H2'
 }
 
-if ($lcuCount -gt 0) {
+if ($lcuCount -gt 0 -and $CatalogDate) {
+    # The exact Catalog last-updated date is authoritative for this run.
+    $versionDate = $CatalogDate
+}
+elseif ($lcuCount -gt 0) {
     $lcuDates = @(
         foreach ($item in @($resolved['LCU'])) {
             $title = [string](Get-Prop $item @('Title','UpdateTitle'))
@@ -850,6 +910,80 @@ foreach ($key in @($updateDeps.Keys)) {
         $updateDeps.Remove($key)
         Write-Host "Replacing baseline $kind dependency: $key"
     }
+}
+
+# Backfill missing Microsoft Catalog origin URL/SHA-1 fields on retained
+# baseline .NET dependencies. These entries are preserved when no new .NET
+# update is found for the requested month, so they otherwise keep old nulls.
+function Set-ManifestObjectProperty {
+    param(
+        [Parameter(Mandatory=$true)][object]$Object,
+        [Parameter(Mandatory=$true)][string]$Name,
+        [Parameter(Mandatory=$true)][AllowEmptyString()][string]$Value
+    )
+
+    if ($Object -is [System.Collections.IDictionary]) {
+        $Object[$Name] = $Value
+        return
+    }
+
+    $property = $Object.PSObject.Properties[$Name]
+    if ($null -ne $property) {
+        $property.Value = $Value
+    }
+    else {
+        $Object | Add-Member -NotePropertyName $Name -NotePropertyValue $Value -Force
+    }
+}
+
+foreach ($entryPair in @($updateDeps.GetEnumerator())) {
+    $entry = $entryPair.Value
+    $kind = Get-ManifestUpdateKind -Key ([string]$entryPair.Key) -Entry $entry
+    if ($kind -ne 'DOTNET') { continue }
+
+    $origin = Get-Prop $entry @('origin')
+    if ($null -eq $origin) { continue }
+
+    $existingUrl = [string](Get-Prop $origin @('url'))
+    $existingSha1 = [string](Get-Prop $origin @('sha1'))
+    if (-not [string]::IsNullOrWhiteSpace($existingUrl) -and
+        -not [string]::IsNullOrWhiteSpace($existingSha1)) {
+        continue
+    }
+
+    $updateId = [string](Get-Prop $origin @('id'))
+    $kb = [string](Get-Prop $origin @('kb'))
+    $architecture = [string](Get-Prop $origin @('arch'))
+    if ([string]::IsNullOrWhiteSpace($architecture)) {
+        $architecture = $archToken
+    }
+
+    if ([string]::IsNullOrWhiteSpace($updateId) -or
+        [string]::IsNullOrWhiteSpace($kb)) {
+        throw "Cannot backfill retained .NET dependency '$($entryPair.Key)': origin.id or origin.kb is missing."
+    }
+
+    Write-Host "Resolving missing Catalog origin fields for retained .NET KB$kb..."
+    $download = Get-CatalogDownload -UpdateId $updateId -ExpectedKb $kb -Architecture $architecture
+
+    if ([string]::IsNullOrWhiteSpace([string]$download.Url)) {
+        throw "Microsoft Update Catalog did not return an origin URL for retained .NET KB$kb."
+    }
+
+    $sha1 = Convert-DigestToBase64 -Download $download
+    if ([string]::IsNullOrWhiteSpace($sha1)) {
+        throw "Microsoft Update Catalog did not return a valid SHA-1 digest for retained .NET KB$kb ($($download.FileName)). Refusing to write null origin.sha1."
+    }
+
+    Set-ManifestObjectProperty -Object $origin -Name 'url' -Value ([string]$download.Url)
+    Set-ManifestObjectProperty -Object $origin -Name 'sha1' -Value $sha1
+
+    if ([string]::IsNullOrWhiteSpace([string](Get-Prop $origin @('file'))) -and
+        -not [string]::IsNullOrWhiteSpace([string]$download.FileName)) {
+        Set-ManifestObjectProperty -Object $origin -Name 'file' -Value ([string]$download.FileName)
+    }
+
+    Write-Host "Backfilled retained .NET KB$kb origin URL and SHA-1."
 }
 
 foreach ($kind in 'LCU','DOTNET') {
